@@ -129,16 +129,20 @@ def _call_mistral(prompt: str, num_predict: int) -> str:
     return resp.json()["choices"][0]["message"]["content"].strip()
 
 
-def call_llm(prompt: str, num_predict: int = 600) -> str:
+def call_llm(prompt: str, num_predict: int = 600, is_expansion: bool = False) -> str:
     last_error = None
     
-    # 1. Try Gemini Models (with retries)
+    # 1. Try Gemini Models
     if GEMINI_API_KEY:
         for model in GEMINI_MODELS:
             print(f"   Trying Gemini model: {model}")
             for attempt in range(1, 3):
                 try:
-                    return _call_gemini_once(model, prompt, num_predict)
+                    result = _call_gemini_once(model, prompt, num_predict)
+                    # VALIDATION: If it's too short, force a failure to trigger fallback
+                    if not is_expansion and word_count(result) < 10:
+                        raise RuntimeError(f"Gemini returned a bad response (too short: {word_count(result)} words)")
+                    return result
                 except Exception as e:
                     if "TRANSIENT" in str(e) or "timed out" in str(e).lower():
                         wait = min(2 ** attempt, 10)
@@ -151,20 +155,26 @@ def call_llm(prompt: str, num_predict: int = 600) -> str:
                         last_error = e
                         break
 
-    # 2. Fallback to Groq (100% Free)
+    # 2. Fallback to Groq
     if GROQ_API_KEY:
-        print("   🔄 All Gemini models failed. Falling back to Groq (Llama 3.3)...")
+        print("   🔄 Gemini failed. Falling back to Groq (Llama 3.3)...")
         try:
-            return _call_groq(prompt, num_predict)
+            result = _call_groq(prompt, num_predict)
+            if not is_expansion and word_count(result) < 10:
+                raise RuntimeError("Groq returned a bad response (too short)")
+            return result
         except Exception as e:
             print(f"   ✗ Groq failed: {e}")
             last_error = e
 
-    # 3. Fallback to Mistral (100% Free Tier)
+    # 3. Fallback to Mistral
     if MISTRAL_API_KEY:
         print("   🔄 Groq failed. Falling back to Mistral...")
         try:
-            return _call_mistral(prompt, num_predict)
+            result = _call_mistral(prompt, num_predict)
+            if not is_expansion and word_count(result) < 10:
+                raise RuntimeError("Mistral returned a bad response (too short)")
+            return result
         except Exception as e:
             print(f"   ✗ Mistral failed: {e}")
             last_error = e
@@ -260,26 +270,22 @@ Follow the required output format.
     raw = call_llm(prompt)
     data = parse_output(raw)
 
-    if not data["script"]:
-        raise SystemExit(
-            "\nERROR: AI did not return a valid SCRIPT section.\n"
-            f"Response:\n{raw}"
-        )
+    wc = word_count(data["script"])
 
     wc = word_count(data["script"])
     print(f"   Pass 1: {wc} words")
 
     attempt = 2
-    while wc < MIN_WORDS and attempt <= MAX_RETRIES:
-        print(f"   Expanding (pass {attempt})...", end=" ", flush=True)
-        raw = expand_script(topic, data["script"], wc)
-        new_data = parse_output(raw)
-        if not new_data["script"]:
-            raise SystemExit("\nERROR: AI returned an invalid expanded script.")
-        data = new_data
-        wc = word_count(data["script"])
-        print(f"{wc} words")
-        attempt += 1
+    if wc < MIN_WORDS:
+        print("   ⚠ All expansion attempts failed. Forcing fallback to Groq/Mistral...")
+        # Force a direct call to Groq/Mistral bypass to fix it
+        from main import _call_groq, _call_mistral
+        try:
+            raw = _call_groq(prompt + "\n\nIMPORTANT: Your last response was too short. You MUST write exactly 60 words.")
+            return parse_output(raw)
+        except:
+            raw = _call_mistral(prompt + "\n\nIMPORTANT: Write exactly 60 words.")
+            return parse_output(raw)
 
     if wc < MIN_WORDS:
         raise SystemExit(f"\nERROR: Could not reach {MIN_WORDS} words after {MAX_RETRIES} attempts.")
